@@ -166,6 +166,13 @@ export const DailySadhanaScreen = ({ navigation }: any) => {
     }
   }, [user]);
 
+  // Background sync any pending offline sadhana entries when user opens sadhana screen
+  useEffect(() => {
+    if (user?.uid) {
+      sadhanaService.syncPendingOfflineEntries(user.uid).catch(() => {});
+    }
+  }, [user?.uid]);
+
   // Load entry, week reading attendance, and monthly satsanga for selected date
   useEffect(() => {
     loadDateEntry(selectedDate);
@@ -188,7 +195,17 @@ export const DailySadhanaScreen = ({ navigation }: any) => {
               entry.correctionReason !== 'Recorded Online Reading Session attendance'))
       );
       if (isDevoteeSubmittedEntry && entry) {
-        setSyncStatus(entry.isCloudSynced === false ? 'offline' : 'synced');
+        if (entry.isCloudSynced === false) {
+          setSyncStatus('saving');
+          sadhanaService
+            .syncUnsyncedEntry(entry)
+            .then((synced) => {
+              setSyncStatus(synced ? 'synced' : 'offline');
+            })
+            .catch(() => setSyncStatus('offline'));
+        } else {
+          setSyncStatus('synced');
+        }
         setDeclaredRounds(String(entry.declaredRounds));
         setCompletedRounds(String(entry.completedRounds));
         setCompletionTime(entry.completionTimeStr || '');
@@ -505,7 +522,8 @@ export const DailySadhanaScreen = ({ navigation }: any) => {
     if (restMinutes === undefined || restMinutes === null || restMinutes.trim() === '') {
       missedFields.push('Daytime Rest (enter minutes or 0)');
     }
-    if (isAlreadySubmitted && !correctionReason.trim()) {
+    const isCloudConfirmed = existingEntry && existingEntry.isCloudSynced !== false;
+    if (isAlreadySubmitted && isCloudConfirmed && !correctionReason.trim()) {
       missedFields.push('Correction / Update Reason (required when updating an already submitted card)');
     }
 
@@ -603,6 +621,19 @@ export const DailySadhanaScreen = ({ navigation }: any) => {
       Alert.alert('Error', err.message || 'Failed to save daily sadhana.');
     } finally {
       setIsSaving(false);
+    }
+  };
+
+  const handleManualSync = async () => {
+    if (!existingEntry || !user?.uid) return;
+    setSyncStatus('saving');
+    const success = await sadhanaService.syncUnsyncedEntry(existingEntry);
+    if (success) {
+      setSyncStatus('synced');
+      Alert.alert('Synced!', 'Your sadhana card has been successfully synced with your counsellor.');
+    } else {
+      setSyncStatus('offline');
+      Alert.alert('Offline', 'Could not sync with cloud. Please check your internet connection and try again.');
     }
   };
 
@@ -772,10 +803,14 @@ export const DailySadhanaScreen = ({ navigation }: any) => {
                     <Text style={styles.syncedText}>🟢 Synced with Counsellor</Text>
                   </View>
                 ) : syncStatus === 'offline' ? (
-                  <View style={styles.offlinePill}>
+                  <TouchableOpacity
+                    style={styles.offlinePill}
+                    onPress={handleManualSync}
+                    activeOpacity={0.7}
+                  >
                     <Ionicons name="cloud-offline" size={13} color="#D97706" />
-                    <Text style={styles.offlineText}>🟠 Saved offline – will sync when online</Text>
-                  </View>
+                    <Text style={styles.offlineText}>🟠 Saved offline – tap to sync</Text>
+                  </TouchableOpacity>
                 ) : (
                   <View style={styles.savingPill}>
                     <ActivityIndicator size="small" color="#2563EB" style={{ transform: [{ scale: 0.65 }] }} />

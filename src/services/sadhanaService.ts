@@ -113,11 +113,19 @@ export const sadhanaService = {
         params.submittedByDevotee !== undefined
           ? params.submittedByDevotee
           : (prevData?.submittedByDevotee ?? true),
-      correctionReason: params.correctionReason,
+      correctionReason: params.correctionReason || undefined,
       auditHistory,
       createdAt: prevData ? (prevData.createdAt || nowIso) : nowIso,
       updatedAt: nowIso,
     };
+
+    // Clean undefined fields so setDoc never fails regardless of SDK / runtime
+    const cleanEntry: Record<string, any> = {};
+    for (const [key, val] of Object.entries(entry)) {
+      if (val !== undefined) {
+        cleanEntry[key] = val;
+      }
+    }
 
     // 4. Save to local persistent storage (always succeeds)
     await localStorageService.saveSadhanaEntry(entry);
@@ -132,10 +140,10 @@ export const sadhanaService = {
     // 5. Attempt Cloud Firestore sync (if permissions/network allow)
     let isCloudSynced = false;
     try {
-      await setDoc(entryRef, entry);
+      await setDoc(entryRef, cleanEntry);
       isCloudSynced = true;
     } catch (cloudErr) {
-      // Gracefully saved in local storage
+      console.warn('Could not sync sadhana entry to cloud:', cloudErr);
       isCloudSynced = false;
     }
     entry.isCloudSynced = isCloudSynced;
@@ -480,6 +488,58 @@ export const sadhanaService = {
         correctionReason: 'Recorded Online Reading Session attendance',
         submittedByDevotee: false,
       });
+    }
+  },
+
+  /**
+   * Sync a specific offline entry to Firestore
+   */
+  syncUnsyncedEntry: async (entry: SadhanaEntry): Promise<boolean> => {
+    if (!entry || !entry.userId || !entry.date) return false;
+    const entryId = entry.id || `${entry.userId}_${entry.date}`;
+    const entryRef = doc(db, 'sadhana_entries', entryId);
+
+    const cleanEntry: Record<string, any> = {};
+    for (const [key, val] of Object.entries(entry)) {
+      if (val !== undefined) {
+        cleanEntry[key] = val;
+      }
+    }
+
+    try {
+      await setDoc(entryRef, cleanEntry);
+      entry.isCloudSynced = true;
+      await localStorageService.saveSadhanaEntry(entry);
+      fastCache.invalidate(`daily_entry_${entry.userId}_${entry.date}`);
+      fastCache.invalidate(`daily_entries_${entry.date}`);
+      fastCache.invalidate(`user_range_${entry.userId}`);
+      return true;
+    } catch (e) {
+      console.warn('Manual/background sync failed:', e);
+      return false;
+    }
+  },
+
+  /**
+   * Scan and sync any pending offline entries for the current user
+   */
+  syncPendingOfflineEntries: async (userId: string): Promise<number> => {
+    if (!userId) return 0;
+    try {
+      const allEntries = await localStorageService.getAllEntriesForDateRange('2020-01-01', '2099-12-31');
+      const userUnsynced = allEntries.filter(
+        (e) => e && e.userId === userId && e.isCloudSynced === false
+      );
+      if (userUnsynced.length === 0) return 0;
+
+      let syncedCount = 0;
+      for (const entry of userUnsynced) {
+        const success = await sadhanaService.syncUnsyncedEntry(entry);
+        if (success) syncedCount++;
+      }
+      return syncedCount;
+    } catch {
+      return 0;
     }
   },
 };

@@ -7,7 +7,7 @@ import {
 } from 'firebase/auth';
 // @ts-ignore - React Native specific persistence export
 import { getReactNativePersistence } from 'firebase/auth';
-import { getFirestore, setLogLevel } from 'firebase/firestore';
+import { initializeFirestore, getFirestore, setLogLevel } from 'firebase/firestore';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Platform } from 'react-native';
 
@@ -48,6 +48,13 @@ try {
   auth = getAuth(app);
 }
 
-const db = getFirestore(app);
+let db: any;
+try {
+  db = initializeFirestore(app, {
+    ignoreUndefinedProperties: true,
+  });
+} catch (e) {
+  db = getFirestore(app);
+}
 
 export { app, auth, db };
