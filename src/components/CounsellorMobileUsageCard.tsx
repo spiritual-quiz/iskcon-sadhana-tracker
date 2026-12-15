@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   View,
   Text,
@@ -14,10 +14,14 @@ import { getTodayDateStringIST, formatDateToDevoteeFormat } from '../utils/dateU
 import {
   mobileUsageService,
   formatMinutesToDisplay,
+  getDateStringOffsetIST,
+  isIgnoredSystemPackage,
+  resolveAppMetadata,
 } from '../services/mobileUsageService';
 import {
   DailyMobileUsageRecord,
   AppSession,
+  AppUsageSummary,
   TimeSlot,
 } from '../types/mobileUsage';
 import { UserProfile } from '../types/auth';
@@ -30,47 +34,121 @@ interface Props {
 
 type FilterPeriod = 'today' | 'yesterday' | 'week' | 'month';
 
+/**
+ * Clean up legacy app names (e.g. "user" -> "Google Pay") and exclude launcher noise
+ * so both historical and newly synced Firestore records display readable app titles.
+ */
+const normalizeRecordForDisplay = (record: DailyMobileUsageRecord): DailyMobileUsageRecord => {
+  const mergedAppsMap = new Map<string, AppUsageSummary>();
+
+  (record.apps || []).forEach((app) => {
+    if (isIgnoredSystemPackage(app.packageName)) return;
+
+    const meta = resolveAppMetadata(app.packageName, app.appName);
+    const cleanedSessions: AppSession[] = (app.sessions || []).map((sess) => ({
+      ...sess,
+      appName: meta.name,
+    }));
+
+    const existing = mergedAppsMap.get(app.packageName);
+    if (existing) {
+      existing.totalMinutes += app.totalMinutes;
+      existing.sessionsCount += app.sessionsCount;
+      existing.sessions = [...existing.sessions, ...cleanedSessions];
+    } else {
+      mergedAppsMap.set(app.packageName, {
+        ...app,
+        appName: meta.name,
+        iconName: meta.icon !== 'apps-outline' ? meta.icon : app.iconName || 'apps-outline',
+        iconColor: meta.color !== '#64748B' ? meta.color : app.iconColor || '#64748B',
+        sessions: cleanedSessions,
+      });
+    }
+  });
+
+  const apps = Array.from(mergedAppsMap.values()).sort((a, b) => b.totalMinutes - a.totalMinutes);
+  const totalScreenMinutes =
+    apps.length > 0
+      ? Math.round(apps.reduce((sum, a) => sum + (a.totalMinutes || 0), 0))
+      : record.totalScreenMinutes || 0;
+
+  apps.forEach((a) => {
+    a.percentage = totalScreenMinutes > 0 ? Math.round((a.totalMinutes / totalScreenMinutes) * 100) : 0;
+  });
+
+  const nightSessions: AppSession[] = (record.nightSessions || [])
+    .filter((s) => !isIgnoredSystemPackage(s.packageName))
+    .map((s) => ({
+      ...s,
+      appName: resolveAppMetadata(s.packageName, s.appName).name,
+    }));
+
+  const nightUsageMinutes =
+    nightSessions.length > 0
+      ? Math.round(nightSessions.reduce((sum, s) => sum + (s.durationMinutes || 0), 0))
+      : record.nightUsageMinutes || 0;
+
+  return {
+    ...record,
+    apps,
+    nightSessions,
+    totalScreenMinutes,
+    nightUsageMinutes,
+    hasLateNightActivity: nightUsageMinutes >= 5,
+  };
+};
+
 export const MobileUsageModal: React.FC<Props> = ({ approvedCounselees, visible, onClose }) => {
   const { theme } = useTheme();
   const [period, setPeriod] = useState<FilterPeriod>('today');
   const [loading, setLoading] = useState<boolean>(false);
   const [records, setRecords] = useState<DailyMobileUsageRecord[]>([]);
+  const [lastSyncedDateByUid, setLastSyncedDateByUid] = useState<Record<string, string>>({});
   const [selectedRecord, setSelectedRecord] = useState<DailyMobileUsageRecord | null>(null);
   const [sessionDetailVisible, setSessionDetailVisible] = useState<boolean>(false);
 
   const todayStr = getTodayDateStringIST();
 
-  const getDateForPeriod = (p: FilterPeriod): { start: string; end: string } => {
-    const today = new Date();
+  const getDateRangeForPeriod = (p: FilterPeriod): { start: string; end: string } => {
     if (p === 'today') {
       return { start: todayStr, end: todayStr };
     }
     if (p === 'yesterday') {
-      const y = new Date(today.getTime() - 24 * 60 * 60 * 1000);
-      const yStr = y.toISOString().split('T')[0];
+      const yStr = getDateStringOffsetIST(-1);
       return { start: yStr, end: yStr };
     }
     if (p === 'week') {
-      const w = new Date(today.getTime() - 7 * 24 * 60 * 60 * 1000);
-      const wStr = w.toISOString().split('T')[0];
-      return { start: wStr, end: todayStr };
+      return { start: getDateStringOffsetIST(-6), end: todayStr };
     }
-    const m = new Date(today.getTime() - 30 * 24 * 60 * 60 * 1000);
-    const mStr = m.toISOString().split('T')[0];
-    return { start: mStr, end: todayStr };
+    return { start: getDateStringOffsetIST(-29), end: todayStr };
   };
 
   const loadUsageData = async (targetPeriod: FilterPeriod) => {
     setLoading(true);
     try {
-      const dates = getDateForPeriod(targetPeriod);
-      let data: DailyMobileUsageRecord[] = [];
-      if (dates.start === dates.end) {
-        data = await mobileUsageService.getDailyUsageForCounsellor(dates.start);
-      } else {
-        data = await mobileUsageService.getWeeklyOrMonthlyUsageForCounsellor(dates.start, dates.end);
-      }
-      setRecords(data);
+      const dates = getDateRangeForPeriod(targetPeriod);
+      const monthStart = getDateStringOffsetIST(-29);
+
+      const [periodData, recentMonthData] = await Promise.all([
+        dates.start === dates.end
+          ? mobileUsageService.getDailyUsageForCounsellor(dates.start)
+          : mobileUsageService.getWeeklyOrMonthlyUsageForCounsellor(dates.start, dates.end),
+        targetPeriod === 'month'
+          ? Promise.resolve<DailyMobileUsageRecord[] | null>(null)
+          : mobileUsageService.getWeeklyOrMonthlyUsageForCounsellor(monthStart, todayStr),
+      ]);
+
+      setRecords(periodData);
+
+      const historySource = recentMonthData ?? periodData;
+      const latestMap: Record<string, string> = {};
+      historySource.forEach((r) => {
+        if (!r?.uid || !r?.date) return;
+        if (!latestMap[r.uid] || r.date > latestMap[r.uid]) {
+          latestMap[r.uid] = r.date;
+        }
+      });
+      setLastSyncedDateByUid(latestMap);
     } catch {
       setRecords([]);
     } finally {
@@ -84,39 +162,70 @@ export const MobileUsageModal: React.FC<Props> = ({ approvedCounselees, visible,
     }
   }, [period, visible]);
 
-  // Aggregate records by counselee UID
-  const recordsByUid = new Map<string, DailyMobileUsageRecord>();
-  records.forEach((r) => {
-    const existing = recordsByUid.get(r.uid);
-    if (!existing) {
-      recordsByUid.set(r.uid, { ...r });
-    } else {
-      existing.totalScreenMinutes += r.totalScreenMinutes;
-      existing.nightUsageMinutes += r.nightUsageMinutes;
-      if (r.hasLateNightActivity) existing.hasLateNightActivity = true;
-      existing.nightSessions = [...existing.nightSessions, ...r.nightSessions];
-      r.apps.forEach((app) => {
-        const found = existing.apps.find((a) => a.packageName === app.packageName);
-        if (found) {
-          found.totalMinutes += app.totalMinutes;
-          found.sessionsCount += app.sessionsCount;
-          found.sessions = [...found.sessions, ...app.sessions];
-        } else {
-          existing.apps.push({ ...app });
-        }
-      });
-      if (existing.totalScreenMinutes > 0) {
-        existing.apps.forEach((a) => {
-          a.percentage = Math.round((a.totalMinutes / existing.totalScreenMinutes) * 100);
+  // Aggregate & normalize records by counselee UID
+  const recordsByUid = useMemo(() => {
+    const map = new Map<string, DailyMobileUsageRecord>();
+
+    records.forEach((raw) => {
+      const normalized = normalizeRecordForDisplay(raw);
+      const existing = map.get(normalized.uid);
+
+      if (!existing) {
+        map.set(normalized.uid, {
+          ...normalized,
+          apps: normalized.apps.map((a) => ({ ...a, sessions: [...a.sessions] })),
+          nightSessions: [...normalized.nightSessions],
         });
+      } else {
+        existing.totalScreenMinutes += normalized.totalScreenMinutes;
+        existing.nightUsageMinutes += normalized.nightUsageMinutes;
+        if (normalized.hasLateNightActivity) existing.hasLateNightActivity = true;
+        existing.nightSessions = [...existing.nightSessions, ...normalized.nightSessions];
+
+        normalized.apps.forEach((app) => {
+          const found = existing.apps.find((a) => a.packageName === app.packageName);
+          if (found) {
+            found.totalMinutes += app.totalMinutes;
+            found.sessionsCount += app.sessionsCount;
+            found.sessions = [...found.sessions, ...app.sessions];
+          } else {
+            existing.apps.push({ ...app, sessions: [...app.sessions] });
+          }
+        });
+
+        if (existing.totalScreenMinutes > 0) {
+          existing.apps.forEach((a) => {
+            a.percentage = Math.round((a.totalMinutes / existing.totalScreenMinutes) * 100);
+          });
+        }
+        existing.apps.sort((a, b) => b.totalMinutes - a.totalMinutes);
       }
-      existing.apps.sort((a, b) => b.totalMinutes - a.totalMinutes);
-    }
-  });
+    });
+
+    return map;
+  }, [records]);
+
+  // Order counselees: synced devotees first (sorted by highest screen time), then waiting/pending
+  const sortedCounselees = useMemo(() => {
+    return [...approvedCounselees].sort((a, b) => {
+      const recA = recordsByUid.get(a.uid);
+      const recB = recordsByUid.get(b.uid);
+      if (recA && !recB) return -1;
+      if (!recA && recB) return 1;
+      if (recA && recB) return recB.totalScreenMinutes - recA.totalScreenMinutes;
+      const lastA = lastSyncedDateByUid[a.uid] || '';
+      const lastB = lastSyncedDateByUid[b.uid] || '';
+      if (lastA && !lastB) return -1;
+      if (!lastA && lastB) return 1;
+      return (a.displayName || '').localeCompare(b.displayName || '');
+    });
+  }, [approvedCounselees, recordsByUid, lastSyncedDateByUid]);
 
   const lateNightAlertCount = Array.from(recordsByUid.values()).filter(
     (r) => r.hasLateNightActivity
   ).length;
+
+  const syncedInPeriodCount = approvedCounselees.filter((u) => recordsByUid.has(u.uid)).length;
 
   const handleOpenDevoteeDetail = (record: DailyMobileUsageRecord) => {
     setSelectedRecord(record);
@@ -132,10 +241,28 @@ export const MobileUsageModal: React.FC<Props> = ({ approvedCounselees, visible,
       night: [],
     };
     sorted.forEach((s) => {
-      groups[s.timeSlot].push(s);
+      if (groups[s.timeSlot]) {
+        groups[s.timeSlot].push(s);
+      }
     });
     return groups;
   };
+
+  const formatSessionTimeLabel = (sess: AppSession): string => {
+    if (period === 'week' || period === 'month') {
+      const d = new Date(sess.startTime + 330 * 60 * 1000);
+      const dayNum = d.getUTCDate();
+      const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+      return `${dayNum} ${months[d.getUTCMonth()]} • ${sess.startTimeFormatted} – ${sess.endTimeFormatted}`;
+    }
+    return `${sess.startTimeFormatted} – ${sess.endTimeFormatted}`;
+  };
+
+  const activeRange = getDateRangeForPeriod(period);
+  const periodRangeDisplay =
+    activeRange.start === activeRange.end
+      ? formatDateToDevoteeFormat(activeRange.start)
+      : `${formatDateToDevoteeFormat(activeRange.start)} – ${formatDateToDevoteeFormat(activeRange.end)}`;
 
   return (
     <>
@@ -163,7 +290,7 @@ export const MobileUsageModal: React.FC<Props> = ({ approvedCounselees, visible,
                   )}
                 </View>
                 <Text style={[styles.modalSubtitle, { color: theme.colors.textMuted }]}>
-                  Daily, weekly & monthly screen time breakdown
+                  {periodRangeDisplay} • {syncedInPeriodCount}/{approvedCounselees.length} synced
                 </Text>
               </View>
               <TouchableOpacity
@@ -217,21 +344,30 @@ export const MobileUsageModal: React.FC<Props> = ({ approvedCounselees, visible,
                     Loading screen usage...
                   </Text>
                 </View>
-              ) : recordsByUid.size === 0 ? (
+              ) : approvedCounselees.length === 0 ? (
                 <View style={styles.emptyBox}>
-                  <Ionicons name="time-outline" size={32} color={theme.colors.textMuted} />
+                  <Ionicons name="people-outline" size={32} color={theme.colors.textMuted} />
                   <Text style={[styles.emptyTitle, { color: theme.colors.text }]}>
-                    No Mobile Usage Synced Yet
-                  </Text>
-                  <Text style={[styles.emptySubtitle, { color: theme.colors.textMuted }]}>
-                    When counselees enable Screen Time Sync on their Android app, their daily app hours will appear here automatically.
+                    No Approved Counselees
                   </Text>
                 </View>
               ) : (
                 <View style={styles.listContainer}>
-                  {approvedCounselees.map((counselee) => {
+                  {recordsByUid.size === 0 && (
+                    <View style={[styles.infoBanner, { backgroundColor: theme.liteColor, borderColor: theme.colors.border }]}>
+                      <Ionicons name="information-circle-outline" size={18} color={theme.thickColor} />
+                      <Text style={[styles.infoBannerText, { color: theme.colors.text }]}>
+                        No devotees have opened the app for {period === 'today' ? 'today' : periodRangeDisplay} yet. Switch to{' '}
+                        <Text style={{ fontWeight: '700' }}>7 Days</Text> or <Text style={{ fontWeight: '700' }}>30 Days</Text> to view synced reports.
+                      </Text>
+                    </View>
+                  )}
+
+                  {sortedCounselees.map((counselee) => {
                     const usage = recordsByUid.get(counselee.uid);
                     if (!usage) {
+                      const lastSyncedDate = lastSyncedDateByUid[counselee.uid];
+                      const hasSyncedBefore = Boolean(lastSyncedDate);
                       return (
                         <View
                           key={counselee.uid}
@@ -242,11 +378,29 @@ export const MobileUsageModal: React.FC<Props> = ({ approvedCounselees, visible,
                               {counselee.displayName || 'Devotee'}
                             </Text>
                             <Text style={[styles.devoteeSub, { color: theme.colors.textMuted }]}>
-                              Permission pending
+                              {hasSyncedBefore
+                                ? `Active • Last synced: ${formatDateToDevoteeFormat(lastSyncedDate)}`
+                                : 'Never synced (older app or non-Android)'}
                             </Text>
                           </View>
-                          <View style={[styles.pendingPill, { backgroundColor: '#FEF3C7' }]}>
-                            <Text style={[styles.pendingPillText, { color: '#B45309' }]}>Not Synced</Text>
+                          <View
+                            style={[
+                              styles.pendingPill,
+                              { backgroundColor: hasSyncedBefore ? '#EFF6FF' : '#FEF3C7' },
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                styles.pendingPillText,
+                                { color: hasSyncedBefore ? '#1D4ED8' : '#B45309' },
+                              ]}
+                            >
+                              {hasSyncedBefore
+                                ? period === 'today'
+                                  ? 'Waiting Open'
+                                  : 'No Data'
+                                : 'Not Synced'}
+                            </Text>
                           </View>
                         </View>
                       );
@@ -261,7 +415,7 @@ export const MobileUsageModal: React.FC<Props> = ({ approvedCounselees, visible,
                       >
                         <View style={styles.counseleeTopRow}>
                           <View style={{ flex: 1 }}>
-                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                               <Text style={[styles.devoteeName, { color: theme.colors.text }]}>
                                 {counselee.displayName || usage.counseleeName}
                               </Text>
@@ -275,11 +429,12 @@ export const MobileUsageModal: React.FC<Props> = ({ approvedCounselees, visible,
                               )}
                             </View>
                             <Text style={[styles.totalTimeText, { color: theme.thickColor }]}>
-                              Total: {formatMinutesToDisplay(usage.totalScreenMinutes)}
+                              Total: {formatMinutesToDisplay(usage.totalScreenMinutes)} • {usage.apps.length}{' '}
+                              {usage.apps.length === 1 ? 'app' : 'apps'}
                             </Text>
                           </View>
                           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-                            <Text style={[styles.viewDetailsText, { color: theme.thickColor }]}>Sessions</Text>
+                            <Text style={[styles.viewDetailsText, { color: theme.thickColor }]}>Details</Text>
                             <Ionicons name="chevron-forward" size={14} color={theme.thickColor} />
                           </View>
                         </View>
@@ -297,6 +452,13 @@ export const MobileUsageModal: React.FC<Props> = ({ approvedCounselees, visible,
                                 </Text>
                               </View>
                             ))}
+                            {usage.apps.length > 4 && (
+                              <View style={[styles.appChip, { backgroundColor: '#F1F5F9' }]}>
+                                <Text style={[styles.appChipText, { color: theme.colors.textMuted, fontWeight: '600' }]}>
+                                  +{usage.apps.length - 4} more apps
+                                </Text>
+                              </View>
+                            )}
                           </View>
                         )}
                       </TouchableOpacity>
@@ -309,7 +471,7 @@ export const MobileUsageModal: React.FC<Props> = ({ approvedCounselees, visible,
         </View>
       </Modal>
 
-      {/* Sub-Modal: Exact App Sessions (Morning, Afternoon, Evening, Night) */}
+      {/* Sub-Modal: Total Summary + Every App Hours + Exact Usage Times */}
       <Modal
         visible={sessionDetailVisible}
         animationType="slide"
@@ -324,8 +486,7 @@ export const MobileUsageModal: React.FC<Props> = ({ approvedCounselees, visible,
                   {selectedRecord?.counseleeName} — Mobile Activity
                 </Text>
                 <Text style={[styles.modalSubtitle, { color: theme.colors.textMuted }]}>
-                  {selectedRecord ? formatDateToDevoteeFormat(selectedRecord.date) : ''} • Total:{' '}
-                  {formatMinutesToDisplay(selectedRecord?.totalScreenMinutes || 0)}
+                  {periodRangeDisplay}
                 </Text>
               </View>
               <TouchableOpacity
@@ -339,6 +500,34 @@ export const MobileUsageModal: React.FC<Props> = ({ approvedCounselees, visible,
             <ScrollView contentContainerStyle={styles.modalContent}>
               {selectedRecord && (
                 <>
+                  {/* 1. Prominent Total Screen Time Card Above All Apps */}
+                  <View style={[styles.totalHeroCard, { backgroundColor: theme.liteColor, borderColor: theme.colors.border }]}>
+                    <View style={{ flex: 1 }}>
+                      <Text style={[styles.totalHeroLabel, { color: theme.colors.textMuted }]}>
+                        TOTAL SCREEN TIME ({periodRangeDisplay})
+                      </Text>
+                      <Text style={[styles.totalHeroValue, { color: theme.thickColor }]}>
+                        {formatMinutesToDisplay(selectedRecord.totalScreenMinutes)}
+                      </Text>
+                    </View>
+                    <View style={styles.totalHeroStats}>
+                      <View style={[styles.heroStatPill, { backgroundColor: theme.colors.card }]}>
+                        <Ionicons name="apps-outline" size={13} color={theme.thickColor} />
+                        <Text style={[styles.heroStatText, { color: theme.colors.text }]}>
+                          {selectedRecord.apps.length} {selectedRecord.apps.length === 1 ? 'App' : 'Apps'}
+                        </Text>
+                      </View>
+                      {selectedRecord.nightUsageMinutes > 0 && (
+                        <View style={[styles.heroStatPill, { backgroundColor: '#FEE2E2' }]}>
+                          <Ionicons name="moon" size={12} color="#DC2626" />
+                          <Text style={[styles.heroStatText, { color: '#DC2626' }]}>
+                            Night: {formatMinutesToDisplay(selectedRecord.nightUsageMinutes)}
+                          </Text>
+                        </View>
+                      )}
+                    </View>
+                  </View>
+
                   {selectedRecord.hasLateNightActivity && (
                     <View style={styles.lateNightBanner}>
                       <Ionicons name="moon" size={18} color="#DC2626" />
@@ -353,51 +542,72 @@ export const MobileUsageModal: React.FC<Props> = ({ approvedCounselees, visible,
                     </View>
                   )}
 
+                  {/* 2. Clean App-by-App Total Hours List (All Apps, Sorted Highest First) */}
                   <Text style={[styles.sectionHeading, { color: theme.thickColor }]}>
-                    Apps Used & Session Times
+                    Apps Used & Total Time
                   </Text>
 
-                  {selectedRecord.apps.map((app) => (
-                    <View
-                      key={app.packageName}
-                      style={[styles.appSummaryCard, { borderColor: theme.colors.borderLight }]}
-                    >
-                      <View style={styles.appSummaryHeader}>
-                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                          <Ionicons name={app.iconName as any} size={18} color={app.iconColor} />
-                          <Text style={[styles.appSummaryName, { color: theme.colors.text }]}>
-                            {app.appName}
-                          </Text>
-                        </View>
-                        <Text style={[styles.appSummaryTotal, { color: theme.thickColor }]}>
-                          {formatMinutesToDisplay(app.totalMinutes)} ({app.percentage}%)
-                        </Text>
-                      </View>
-
-                      <View style={styles.sessionsList}>
-                        {app.sessions.map((sess, idx) => (
-                          <View key={idx} style={styles.sessionItemRow}>
-                            <View style={styles.sessionBullet} />
-                            <Text style={[styles.sessionSlotText, { color: theme.colors.textMuted }]}>
-                              {sess.timeSlot.toUpperCase()}:
-                            </Text>
-                            <Text style={[styles.sessionIntervalText, { color: theme.colors.text }]}>
-                              {sess.startTimeFormatted} – {sess.endTimeFormatted}
-                            </Text>
-                            <Text style={[styles.sessionDurationText, { color: theme.colors.textMuted }]}>
-                              ({formatMinutesToDisplay(sess.durationMinutes)})
-                            </Text>
-                            {sess.timeSlot === 'night' && (
-                              <Ionicons name="moon" size={12} color="#DC2626" style={{ marginLeft: 4 }} />
-                            )}
+                  {selectedRecord.apps.length === 0 ? (
+                    <Text style={[styles.noAppsText, { color: theme.colors.textMuted }]}>
+                      No app usage recorded for this period.
+                    </Text>
+                  ) : (
+                    <View style={[styles.appsTableCard, { borderColor: theme.colors.borderLight }]}>
+                      {selectedRecord.apps.map((app, index) => (
+                        <View
+                          key={app.packageName}
+                          style={[
+                            styles.appBreakdownRow,
+                            index < selectedRecord.apps.length - 1 && {
+                              borderBottomWidth: 1,
+                              borderBottomColor: theme.colors.borderLight,
+                            },
+                          ]}
+                        >
+                          <View style={styles.appBreakdownTop}>
+                            <View style={styles.appNameLeft}>
+                              <View style={[styles.appIconCircle, { backgroundColor: `${app.iconColor}18` }]}>
+                                <Ionicons name={app.iconName as any} size={16} color={app.iconColor} />
+                              </View>
+                              <View style={{ flex: 1 }}>
+                                <Text style={[styles.appSummaryName, { color: theme.colors.text }]}>
+                                  {app.appName}
+                                </Text>
+                                <Text style={[styles.appSessionsMeta, { color: theme.colors.textMuted }]}>
+                                  {app.sessionsCount} {app.sessionsCount === 1 ? 'session' : 'sessions'}
+                                </Text>
+                              </View>
+                            </View>
+                            <View style={styles.appDurationRight}>
+                              <Text style={[styles.appSummaryTotal, { color: theme.thickColor }]}>
+                                {formatMinutesToDisplay(app.totalMinutes)}
+                              </Text>
+                              <Text style={[styles.appPercentageSub, { color: theme.colors.textMuted }]}>
+                                {app.percentage}%
+                              </Text>
+                            </View>
                           </View>
-                        ))}
-                      </View>
-                    </View>
-                  ))}
 
-                  <Text style={[styles.sectionHeading, { color: theme.thickColor, marginTop: 18 }]}>
-                    Chronological Day Timeline
+                          {/* Clean proportion bar */}
+                          <View style={styles.progressTrack}>
+                            <View
+                              style={[
+                                styles.progressFill,
+                                {
+                                  width: `${Math.min(100, Math.max(3, app.percentage))}%`,
+                                  backgroundColor: app.iconColor || theme.thickColor,
+                                },
+                              ]}
+                            />
+                          </View>
+                        </View>
+                      ))}
+                    </View>
+                  )}
+
+                  {/* 3. Exact Usage Times Underneath (Chronological Morning/Afternoon/Evening/Night) */}
+                  <Text style={[styles.sectionHeading, { color: theme.thickColor, marginTop: 14 }]}>
+                    Exact Usage Times (Chronological)
                   </Text>
 
                   {(() => {
@@ -415,6 +625,10 @@ export const MobileUsageModal: React.FC<Props> = ({ approvedCounselees, visible,
                       const list = grouped[sl.slot];
                       if (list.length === 0) return null;
 
+                      const slotTotalMin = Math.round(
+                        list.reduce((sum, s) => sum + (s.durationMinutes || 0), 0)
+                      );
+
                       return (
                         <View
                           key={sl.slot}
@@ -425,16 +639,21 @@ export const MobileUsageModal: React.FC<Props> = ({ approvedCounselees, visible,
                           ]}
                         >
                           <View style={styles.slotHeader}>
-                            <Ionicons name={sl.icon as any} size={15} color={sl.color} />
-                            <Text style={[styles.slotTitle, { color: sl.color }]}>{sl.title}</Text>
+                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+                              <Ionicons name={sl.icon as any} size={15} color={sl.color} />
+                              <Text style={[styles.slotTitle, { color: sl.color }]}>{sl.title}</Text>
+                            </View>
+                            <Text style={[styles.slotTotalText, { color: sl.color }]}>
+                              {formatMinutesToDisplay(slotTotalMin)}
+                            </Text>
                           </View>
 
                           {list.map((sess, idx) => (
                             <View key={idx} style={styles.timelineRow}>
                               <Text style={[styles.timelineTime, { color: theme.colors.textMuted }]}>
-                                {sess.startTimeFormatted} – {sess.endTimeFormatted}
+                                {formatSessionTimeLabel(sess)}
                               </Text>
-                              <Text style={[styles.timelineApp, { color: theme.colors.text }]}>
+                              <Text style={[styles.timelineApp, { color: theme.colors.text }]} numberOfLines={1}>
                                 {sess.appName}
                               </Text>
                               <Text style={[styles.timelineDuration, { color: theme.thickColor }]}>
@@ -516,9 +735,18 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: '600',
   },
-  emptySubtitle: {
+  infoBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    padding: 10,
+    borderRadius: 10,
+    borderWidth: 1,
+    marginBottom: 4,
+  },
+  infoBannerText: {
+    flex: 1,
     fontSize: 12,
-    textAlign: 'center',
     lineHeight: 17,
   },
   listContainer: {
@@ -533,6 +761,7 @@ const styles = StyleSheet.create({
   },
   devoteeInfo: {
     flex: 1,
+    paddingRight: 8,
   },
   devoteeName: {
     fontSize: 13.5,
@@ -540,7 +769,7 @@ const styles = StyleSheet.create({
   },
   devoteeSub: {
     fontSize: 11,
-    marginTop: 1,
+    marginTop: 2,
   },
   pendingPill: {
     paddingHorizontal: 8,
@@ -607,7 +836,7 @@ const styles = StyleSheet.create({
     justifyContent: 'flex-end',
   },
   modalSheet: {
-    maxHeight: '85%',
+    maxHeight: '88%',
     borderTopLeftRadius: 20,
     borderTopRightRadius: 20,
   },
@@ -641,6 +870,41 @@ const styles = StyleSheet.create({
     paddingBottom: 40,
     gap: 12,
   },
+  totalHeroCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    padding: 14,
+    borderRadius: 12,
+    borderWidth: 1,
+    gap: 10,
+  },
+  totalHeroLabel: {
+    fontSize: 10.5,
+    fontWeight: '700',
+    letterSpacing: 0.4,
+  },
+  totalHeroValue: {
+    fontSize: 26,
+    fontWeight: '800',
+    marginTop: 2,
+  },
+  totalHeroStats: {
+    alignItems: 'flex-end',
+    gap: 6,
+  },
+  heroStatPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 8,
+  },
+  heroStatText: {
+    fontSize: 11.5,
+    fontWeight: '700',
+  },
   lateNightBanner: {
     flexDirection: 'row',
     gap: 10,
@@ -664,52 +928,68 @@ const styles = StyleSheet.create({
   sectionHeading: {
     fontSize: 14,
     fontWeight: '700',
-    marginBottom: 4,
+    marginBottom: 2,
   },
-  appSummaryCard: {
+  noAppsText: {
+    fontSize: 12.5,
+    fontStyle: 'italic',
+  },
+  appsTableCard: {
     borderWidth: 1,
-    borderRadius: 10,
-    padding: 10,
+    borderRadius: 12,
+    overflow: 'hidden',
+  },
+  appBreakdownRow: {
+    paddingHorizontal: 12,
+    paddingVertical: 10,
     gap: 6,
   },
-  appSummaryHeader: {
+  appBreakdownTop: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
     alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  appNameLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    flex: 1,
+  },
+  appIconCircle: {
+    width: 30,
+    height: 30,
+    borderRadius: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   appSummaryName: {
     fontSize: 13.5,
     fontWeight: '700',
   },
+  appSessionsMeta: {
+    fontSize: 11,
+  },
+  appDurationRight: {
+    alignItems: 'flex-end',
+  },
   appSummaryTotal: {
-    fontSize: 13,
-    fontWeight: '700',
+    fontSize: 14,
+    fontWeight: '800',
   },
-  sessionsList: {
-    paddingLeft: 10,
-    gap: 4,
-  },
-  sessionItemRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  sessionBullet: {
-    width: 4,
-    height: 4,
-    borderRadius: 2,
-    backgroundColor: '#94A3B8',
-  },
-  sessionSlotText: {
-    fontSize: 10.5,
+  appPercentageSub: {
+    fontSize: 11,
     fontWeight: '600',
   },
-  sessionIntervalText: {
-    fontSize: 11.5,
-    fontWeight: '500',
+  progressTrack: {
+    height: 5,
+    backgroundColor: '#E2E8F0',
+    borderRadius: 3,
+    overflow: 'hidden',
   },
-  sessionDurationText: {
-    fontSize: 11,
+  progressFill: {
+    height: '100%',
+    borderRadius: 3,
   },
   slotBlock: {
     borderWidth: 1,
@@ -724,11 +1004,15 @@ const styles = StyleSheet.create({
   slotHeader: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    justifyContent: 'space-between',
     marginBottom: 4,
   },
   slotTitle: {
     fontSize: 12.5,
+    fontWeight: '700',
+  },
+  slotTotalText: {
+    fontSize: 12,
     fontWeight: '700',
   },
   timelineRow: {
@@ -736,10 +1020,11 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     alignItems: 'center',
     paddingVertical: 2,
+    gap: 8,
   },
   timelineTime: {
-    fontSize: 11.5,
-    width: 140,
+    fontSize: 11,
+    minWidth: 128,
   },
   timelineApp: {
     fontSize: 12,

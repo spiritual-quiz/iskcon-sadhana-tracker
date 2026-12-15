@@ -75,6 +75,9 @@ import {
   formatMinutesToDisplay,
   formatTimestampTime,
   getTimeSlotForTimestamp,
+  resolveAppMetadata,
+  isIgnoredSystemPackage,
+  getISTDayBoundariesMs,
 } from '../mobileUsageService';
 
 describe('Service Logic and Integration Verification', () => {
@@ -504,6 +507,22 @@ describe('Service Logic and Integration Verification', () => {
     it('checks usage permission safely without crashing', async () => {
       const hasPerm = await mobileUsageService.hasUsagePermission();
       expect(typeof hasPerm).toBe('boolean');
+    });
+
+    it('resolves readable Indian and system app names cleanly', () => {
+      expect(resolveAppMetadata('com.google.android.apps.nbu.paisa.user').name).toBe('Google Pay');
+      expect(resolveAppMetadata('com.phonepe.app').name).toBe('PhonePe');
+      expect(resolveAppMetadata('com.google.android.gm').name).toBe('Gmail');
+      expect(resolveAppMetadata('com.linkedin.android').name).toBe('LinkedIn');
+      expect(resolveAppMetadata('com.example.custom', 'Custom App Name').name).toBe('Custom App Name');
+      expect(isIgnoredSystemPackage('com.miui.home')).toBe(true);
+      expect(isIgnoredSystemPackage('org.iskcon.sadhanatracker')).toBe(true);
+      expect(isIgnoredSystemPackage('com.google.android.youtube')).toBe(false);
+    });
+
+    it('computes exact 24-hour IST day boundaries', () => {
+      const { startMs, endMs } = getISTDayBoundariesMs('2026-12-14');
+      expect(endMs - startMs + 1).toBe(24 * 60 * 60 * 1000);
     });
   });
 });

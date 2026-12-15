@@ -24,6 +24,7 @@ import { sadhanaService } from '../../services/sadhanaService';
 import { attendanceService } from '../../services/attendanceService';
 import { notificationService } from '../../services/notificationService';
 import { reportService } from '../../services/reportService';
+import { mobileUsageService } from '../../services/mobileUsageService';
 import { fastCache } from '../../services/fastCacheService';
 import { evaluateDailySadhana, calculateGrade } from '../../utils/scoringEngine';
 import {
@@ -576,6 +577,9 @@ export const DailySadhanaScreen = ({ navigation }: any) => {
       const todayStr = getTodayDateStringIST();
       if (selectedDate === todayStr) {
         await notificationService.cancelTodayReminders();
+      }
+      if (Platform.OS === 'android' && user.role !== 'counsellor') {
+        mobileUsageService.syncCounseleeUsageIfDue(user, true).catch(() => {});
       }
 
       // Invalidate caches and immediately publish/update the shared weekly summary so Sanga is up-to-date!
