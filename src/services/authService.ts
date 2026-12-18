@@ -205,6 +205,12 @@ export const authService = {
         throw new Error('Incorrect password. Please verify your credentials or tap "Forgot Password?".');
       }
       if (firebaseErr.code === 'auth/user-not-found') {
+        const cloudProfile = await authService.findUserByEmailInFirestore(cleanEmail);
+        if (cloudProfile) {
+          throw new Error(
+            'Your devotee profile exists, but login credentials need to be set up. Please tap "Forgot Password?" or Register with your invitation code using this same email.'
+          );
+        }
         throw new Error('No devotee account found with this email. Please verify your email or register as a new counselee.');
       }
       if (firebaseErr.code === 'auth/too-many-requests') {
@@ -986,6 +992,29 @@ export const authService = {
   },
 
   /**
+   * Look up a user profile by email directly in Cloud Firestore
+   */
+  findUserByEmailInFirestore: async (email: string): Promise<UserProfile | null> => {
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail) return null;
+    try {
+      const q = query(collection(db, 'users'), where('email', '==', cleanEmail));
+      const snap = await Promise.race([
+        getDocs(q),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 5000)),
+      ]);
+      if (!snap.empty) {
+        const profile = snap.docs[0].data() as UserProfile;
+        await localStorageService.saveUser(profile).catch(() => {});
+        return profile;
+      }
+    } catch {
+      // Offline or Firestore unavailable
+    }
+    return null;
+  },
+
+  /**
    * Send Password Recovery Email
    */
   sendPasswordReset: async (
@@ -1006,10 +1035,12 @@ export const authService = {
       throw new Error('Please enter a valid email address.');
     }
 
-    // Check if this email exists in system or local accounts
+    // Check if this email exists locally, in Cloud Firestore, or as known default accounts
     const localUser = await localStorageService.getUserByEmail(cleanEmail);
+    const cloudUser = localUser ? null : await authService.findUserByEmailInFirestore(cleanEmail);
     const isKnown =
       localUser ||
+      cloudUser ||
       isCounsellorIdentifier(cleanEmail) ||
       cleanEmail === 'devotee@iskcon.org';
 
@@ -1024,6 +1055,11 @@ export const authService = {
         message: `A password reset link has been dispatched to ${cleanEmail}. Please check your inbox (and Spam folder) to reset your credentials.`,
       };
     } catch (fbErr: any) {
+      if (fbErr?.code === 'auth/user-not-found') {
+        throw new Error(
+          `Your profile (${cleanEmail}) is in our database, but needs password setup. Please tap "Register Here" with your invitation code using ${cleanEmail} to set your password.`
+        );
+      }
       // Offline / fallback mode
       await authService.resetPasswordDirectly(cleanEmail, 'Sadhana@108');
       return {
@@ -1035,14 +1071,15 @@ export const authService = {
   },
 
   /**
-   * Reset user password directly on the device
+   * Reset user password on the device and dispatch cloud reset link for counselees
    */
   resetPasswordDirectly: async (
     email: string,
     newPassword: string
   ): Promise<{ success: boolean; message: string }> => {
     let cleanEmail = email.trim().toLowerCase();
-    if (isCounsellorIdentifier(cleanEmail)) {
+    const isCounsellor = isCounsellorIdentifier(cleanEmail);
+    if (isCounsellor) {
       cleanEmail = 'madhavcarandas@gmail.com';
       // Sync counsellor password to Firestore so web instances have it
       setDoc(doc(db, 'app_settings', 'counsellor_auth'), {
@@ -1056,7 +1093,14 @@ export const authService = {
       throw new Error('Password must be at least 6 characters long.');
     }
 
-    const updated = await localStorageService.updateUserPassword(cleanEmail, newPassword);
+    let updated = await localStorageService.updateUserPassword(cleanEmail, newPassword);
+    if (!updated) {
+      const cloudUser = await authService.findUserByEmailInFirestore(cleanEmail);
+      if (cloudUser) {
+        await localStorageService.saveUser(cloudUser, newPassword);
+        updated = true;
+      }
+    }
     if (!updated) {
       throw new Error('No registered account was found with this email address.');
     }
@@ -1073,9 +1117,20 @@ export const authService = {
       }
     } catch {}
 
+    // For counselee cloud accounts, also dispatch Firebase password reset email so cloud login matches
+    let sentEmailReset = false;
+    if (!isCounsellor && cleanEmail !== 'devotee@iskcon.org') {
+      try {
+        await sendPasswordResetEmail(auth, cleanEmail);
+        sentEmailReset = true;
+      } catch {}
+    }
+
     return {
       success: true,
-      message: `Password has been successfully updated for ${cleanEmail}! You can now sign in with your new password.`,
+      message: sentEmailReset
+        ? `A password reset link has also been sent to ${cleanEmail}. Please check your Gmail (and Spam) to confirm your new password for cloud sign-in across devices.`
+        : `Password has been successfully updated for ${cleanEmail}! You can now sign in with your new password.`,
     };
   },
 

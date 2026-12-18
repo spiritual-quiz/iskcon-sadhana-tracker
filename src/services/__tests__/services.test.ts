@@ -227,6 +227,32 @@ describe('Service Logic and Integration Verification', () => {
       );
     });
 
+    test('finds cloud-registered user in Firestore during password reset even when local cache is empty', async () => {
+      const firestore = require('firebase/firestore');
+      firestore.getDocs.mockResolvedValueOnce({
+        empty: false,
+        docs: [
+          {
+            data: () => ({
+              uid: 'cloud_uid_yadav',
+              email: 'yadavrajsky@gmail.com',
+              displayName: 'Akash Yadav',
+              phoneNumber: '9420656024',
+              role: 'counselee',
+              status: 'approved',
+              declaredRounds: 12,
+              createdAt: '2026-11-05T05:32:19.230Z',
+              updatedAt: '2026-12-18T05:56:30.209Z',
+            }),
+          },
+        ],
+      });
+
+      const res = await authService.sendPasswordReset('yadavrajsky@gmail.com');
+      expect(res.success).toBe(true);
+      expect(res.message).toContain('yadavrajsky@gmail.com');
+    });
+
     test('resets password directly on device and verifies sign in with new password', async () => {
       // Direct reset
       const resetRes = await authService.resetPasswordDirectly(
