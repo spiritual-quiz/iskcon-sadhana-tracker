@@ -26,11 +26,13 @@ import { biometricService, BiometricAccount } from '../../services/biometricServ
 import { UserProfile } from '../../types/auth';
 import { isCounsellorIdentifier } from '../../utils/counsellorUtils';
 import { showCrossPlatformAlert } from '../../utils/alertUtils';
+import { updateService } from '../../services/updateService';
 
 export const LoginScreen = ({ navigation }: any) => {
   const insets = useSafeAreaInsets();
   const { signIn } = useAuth();
   const { theme } = useTheme();
+  const appVersion = updateService.getCurrentVersion();
 
   // Mode: 'biometric' (banking-style remembered devotee) or 'credentials' (email/password form)
   const [viewMode, setViewMode] = useState<'biometric' | 'credentials'>('credentials');
@@ -594,6 +596,9 @@ export const LoginScreen = ({ navigation }: any) => {
             Hare Krishna Hare Krishna Krishna Krishna Hare Hare{'\n'}
             Hare Rama Hare Rama Rama Rama Hare Hare
           </Text>
+          <Text style={[styles.footerText, { marginTop: 6, fontSize: 10.5, opacity: 0.65 }]}>
+            v{appVersion.version} (Build #{appVersion.versionCode})
+          </Text>
         </View>
       </ScrollView>
 
@@ -727,7 +732,7 @@ export const LoginScreen = ({ navigation }: any) => {
                 </View>
 
                 <Text style={styles.modalSubtitle}>
-                  Enter your registered email address. You can set a new password directly below, or tap Reset to restore default credentials.
+                  Enter your registered email address and tap Reset Password (leave New Password blank) to receive a reset link in Gmail.
                 </Text>
 
                 <View style={styles.modalInputGroup}>

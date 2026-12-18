@@ -1001,12 +1001,25 @@ export const authService = {
       const q = query(collection(db, 'users'), where('email', '==', cleanEmail));
       const snap = await Promise.race([
         getDocs(q),
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 5000)),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 10000)),
       ]);
       if (!snap.empty) {
         const profile = snap.docs[0].data() as UserProfile;
         await localStorageService.saveUser(profile).catch(() => {});
         return profile;
+      }
+
+      // Case-insensitive fallback scan in case Firestore email was stored with uppercase letters
+      const allSnap = await Promise.race([
+        getDocs(collection(db, 'users')),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 10000)),
+      ]);
+      for (const d of allSnap.docs) {
+        const p = d.data() as UserProfile;
+        if (p?.email && p.email.trim().toLowerCase() === cleanEmail) {
+          await localStorageService.saveUser(p).catch(() => {});
+          return p;
+        }
       }
     } catch {
       // Offline or Firestore unavailable
