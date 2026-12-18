@@ -62,9 +62,6 @@ export const LoginScreen = ({ navigation }: any) => {
   // Forgot password modal state
   const [showForgotModal, setShowForgotModal] = useState<boolean>(false);
   const [resetEmail, setResetEmail] = useState<string>('');
-  const [resetNewPassword, setResetNewPassword] = useState<string>('');
-  const [resetConfirmPassword, setResetConfirmPassword] = useState<string>('');
-  const [showResetNewPassword, setShowResetNewPassword] = useState<boolean>(false);
   const [isSendingReset, setIsSendingReset] = useState<boolean>(false);
 
   const scrollViewRef = useRef<ScrollView>(null);
@@ -264,36 +261,6 @@ export const LoginScreen = ({ navigation }: any) => {
       return;
     }
 
-    // 1. If devotee entered a new password directly in the recovery modal
-    if (resetNewPassword) {
-      if (resetNewPassword.length < 6) {
-        showCrossPlatformAlert('Password Too Short', 'Password must be at least 6 characters long.');
-        return;
-      }
-      if (resetNewPassword !== resetConfirmPassword) {
-        showCrossPlatformAlert('Password Mismatch', 'The passwords you entered do not match. Please re-enter them.');
-        return;
-      }
-
-      setIsSendingReset(true);
-      try {
-        const res = await authService.resetPasswordDirectly(targetEmail, resetNewPassword);
-        setShowForgotModal(false);
-        setEmail(targetEmail);
-        setPassword(resetNewPassword);
-        setResetNewPassword('');
-        setResetConfirmPassword('');
-        setViewMode('credentials');
-        showCrossPlatformAlert('Password Updated', res.message);
-      } catch (err: any) {
-        showCrossPlatformAlert('Reset Failed', err.message || 'Could not reset password.');
-      } finally {
-        setIsSendingReset(false);
-      }
-      return;
-    }
-
-    // 2. Otherwise, perform standard reset or restore default counsellor credentials
     showCrossPlatformAlert(
       'Confirm Password Reset',
       isCounsellorIdentifier(targetEmail)
@@ -312,8 +279,6 @@ export const LoginScreen = ({ navigation }: any) => {
               if (isCounsellorIdentifier(targetEmail) || res.isDemoMode) {
                 setPassword('Sadhana@108');
               }
-              setResetNewPassword('');
-              setResetConfirmPassword('');
               setViewMode('credentials');
               showCrossPlatformAlert('Password Recovery', res.message);
             } catch (err: any) {
@@ -732,7 +697,7 @@ export const LoginScreen = ({ navigation }: any) => {
                 </View>
 
                 <Text style={styles.modalSubtitle}>
-                  Enter your registered email address and tap Reset Password (leave New Password blank) to receive a reset link in Gmail.
+                  Enter your registered email address and tap Send Reset Link to receive a password reset link in your Gmail.
                 </Text>
 
                 <View style={styles.modalInputGroup}>
@@ -756,58 +721,6 @@ export const LoginScreen = ({ navigation }: any) => {
                   </View>
                 </View>
 
-                <View style={styles.modalInputGroup}>
-                  <Text style={styles.modalInputLabel}>New Password (Optional)</Text>
-                  <View style={styles.modalInputWrapper}>
-                    <Ionicons
-                      name="lock-closed-outline"
-                      size={18}
-                      color={THEME.colors.textMuted}
-                      style={styles.modalInputIcon}
-                    />
-                    <TextInput
-                      style={styles.modalTextInput}
-                      placeholder="Enter new password (optional)"
-                      value={resetNewPassword}
-                      onChangeText={setResetNewPassword}
-                      secureTextEntry={!showResetNewPassword}
-                      autoCapitalize="none"
-                    />
-                    <TouchableOpacity
-                      onPress={() => setShowResetNewPassword(!showResetNewPassword)}
-                      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                    >
-                      <Ionicons
-                        name={showResetNewPassword ? 'eye-off-outline' : 'eye-outline'}
-                        size={18}
-                        color={THEME.colors.textMuted}
-                      />
-                    </TouchableOpacity>
-                  </View>
-                </View>
-
-                {resetNewPassword.length > 0 && (
-                  <View style={styles.modalInputGroup}>
-                    <Text style={styles.modalInputLabel}>Confirm New Password</Text>
-                    <View style={styles.modalInputWrapper}>
-                      <Ionicons
-                        name="lock-closed-outline"
-                        size={18}
-                        color={THEME.colors.textMuted}
-                        style={styles.modalInputIcon}
-                      />
-                      <TextInput
-                        style={styles.modalTextInput}
-                        placeholder="Re-enter new password"
-                        value={resetConfirmPassword}
-                        onChangeText={setResetConfirmPassword}
-                        secureTextEntry={!showResetNewPassword}
-                        autoCapitalize="none"
-                      />
-                    </View>
-                  </View>
-                )}
-
                 <TouchableOpacity
                   style={[
                     styles.sendResetButton,
@@ -821,10 +734,8 @@ export const LoginScreen = ({ navigation }: any) => {
                     <ActivityIndicator color="#FFFFFF" size="small" />
                   ) : (
                     <>
-                      <Ionicons name="key-outline" size={18} color="#FFFFFF" />
-                      <Text style={styles.sendResetButtonText}>
-                        {resetNewPassword ? 'Update & Save New Password' : 'Reset Password'}
-                      </Text>
+                      <Ionicons name="mail-outline" size={18} color="#FFFFFF" />
+                      <Text style={styles.sendResetButtonText}>Send Reset Link</Text>
                     </>
                   )}
                 </TouchableOpacity>
