@@ -3,7 +3,13 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { collection, doc, getDocs, setDoc, query, where } from 'firebase/firestore';
 import { db } from '../config/firebase';
 import { UserProfile } from '../types/auth';
-import { formatDateToString, getNowInIST, getTodayDateStringIST } from '../utils/dateUtils';
+import {
+  formatDateToString,
+  getDateStringOffsetIST,
+  getNowInIST,
+  getTodayDateStringIST,
+} from '../utils/dateUtils';
+export { getDateStringOffsetIST };
 import {
   AppSession,
   AppUsageSummary,
@@ -222,15 +228,6 @@ export const getISTDayBoundariesMs = (dateStr: string): { startMs: number; endMs
   const startMs = Date.UTC(y, m - 1, d, 0, 0, 0, 0) - IST_OFFSET_MS;
   const endMs = startMs + 24 * 60 * 60 * 1000 - 1;
   return { startMs, endMs };
-};
-
-/**
- * Get YYYY-MM-DD in IST shifted by daysDelta (e.g. -1 for yesterday)
- */
-export const getDateStringOffsetIST = (daysDelta: number): string => {
-  const istNow = getNowInIST();
-  const shifted = new Date(istNow.getTime() + daysDelta * 24 * 60 * 60 * 1000);
-  return formatDateToString(shifted);
 };
 
 interface RawUsageSession {

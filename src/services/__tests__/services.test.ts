@@ -79,6 +79,7 @@ import {
   isIgnoredSystemPackage,
   getISTDayBoundariesMs,
 } from '../mobileUsageService';
+import { calculateContinuousNotFilledDays } from '../../utils/notFilledUtils';
 
 describe('Service Logic and Integration Verification', () => {
   describe('Invitation Code Logic', () => {
@@ -549,6 +550,68 @@ describe('Service Logic and Integration Verification', () => {
     it('computes exact 24-hour IST day boundaries', () => {
       const { startMs, endMs } = getISTDayBoundariesMs('2026-12-14');
       expect(endMs - startMs + 1).toBe(24 * 60 * 60 * 1000);
+    });
+  });
+
+  describe('Continuous Not-Filled Streak Calculation', () => {
+    const todayStr = '2026-12-26';
+    const yesterdayStr = '2026-12-25';
+
+    const makeEntry = (date: string, submittedByDevotee = true) =>
+      ({
+        id: `u_${date}`,
+        userId: 'u',
+        date,
+        submittedByDevotee,
+      } as any);
+
+    test('counts continuous missed days strictly when >= 3', () => {
+      const res3 = calculateContinuousNotFilledDays({
+        entries: [makeEntry('2026-12-22')],
+        todayStr,
+        yesterdayStr,
+      });
+      expect(res3.continuousMissedDays).toBe(3);
+
+      const res10 = calculateContinuousNotFilledDays({
+        entries: [makeEntry('2026-12-15')],
+        todayStr,
+        yesterdayStr,
+      });
+      expect(res10.continuousMissedDays).toBe(10);
+    });
+
+    test('resets streak when devotee filled even 1 recent day after missing previously', () => {
+      const resAfterFillingOneDay = calculateContinuousNotFilledDays({
+        entries: [makeEntry('2026-12-10'), makeEntry('2026-12-24')],
+        todayStr,
+        yesterdayStr,
+      });
+      expect(resAfterFillingOneDay.continuousMissedDays).toBe(1);
+
+      const resFilledYesterday = calculateContinuousNotFilledDays({
+        entries: [makeEntry('2026-12-25')],
+        todayStr,
+        yesterdayStr,
+      });
+      expect(resFilledYesterday.continuousMissedDays).toBe(0);
+    });
+
+    test('ignores automated online-reading placeholder entries and handles never-filled users', () => {
+      const resAutoOnly = calculateContinuousNotFilledDays({
+        entries: [makeEntry('2026-12-20'), makeEntry('2026-12-25', false)],
+        todayStr,
+        yesterdayStr,
+      });
+      expect(resAutoOnly.continuousMissedDays).toBe(5);
+
+      const resNeverFilled = calculateContinuousNotFilledDays({
+        entries: [],
+        createdAt: '2026-12-16T08:00:00.000Z',
+        todayStr,
+        yesterdayStr,
+      });
+      expect(resNeverFilled.continuousMissedDays).toBe(10);
     });
   });
 });

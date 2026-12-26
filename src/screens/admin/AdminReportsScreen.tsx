@@ -26,13 +26,19 @@ import { reportService } from '../../services/reportService';
 import { attendanceService } from '../../services/attendanceService';
 import {
   getTodayDateStringIST,
+  getDateStringOffsetIST,
   getWeekDetails,
   formatMinutesToHours,
   calculateSleepDurationMinutes,
   getMonthCalendarWeeks,
+  formatDateToDevoteeFormat,
   CalendarWeek,
   MONTH_NAMES_SHORT,
 } from '../../utils/dateUtils';
+import {
+  calculateContinuousNotFilledDays,
+  isGenuineDevoteeSubmission,
+} from '../../utils/notFilledUtils';
 import { SadhanaEntry } from '../../types/sadhana';
 import { UserProfile } from '../../types/auth';
 import { WeeklyReport, MonthlyReport } from '../../types/report';
@@ -45,13 +51,21 @@ interface DevoteeWeekSummary {
   dayMap: { [dateStr: string]: SadhanaEntry | undefined };
 }
 
+interface NotFilledDevoteeRow {
+  user: UserProfile;
+  continuousMissedDays: number;
+  lastFilledDate: string | null;
+  hasNeverFilled: boolean;
+}
+
 export const AdminReportsScreen = ({ navigation }: any) => {
   const { user } = useAuth();
   const { theme } = useTheme();
   const todayStr = getTodayDateStringIST();
+  const yesterdayStr = getDateStringOffsetIST(-1);
 
-  // Active Top Tab: Daily | Weekly | Monthly | Download
-  const [activeTab, setActiveTab] = useState<'daily' | 'weekly' | 'monthly' | 'download'>('daily');
+  // Active Top Tab: Daily | Weekly | Monthly | Not Filled | Download
+  const [activeTab, setActiveTab] = useState<'daily' | 'weekly' | 'monthly' | 'notFilled' | 'download'>('daily');
 
   // Search box state (filters all 3 tabs in real-time)
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -130,6 +144,11 @@ export const AdminReportsScreen = ({ navigation }: any) => {
   const [monthlyFilterMode, setMonthlyFilterMode] = useState<'all' | 'lowScore'>('all');
 
   // -------------------------------------------------------------
+  // NOT FILLED TAB STATE (3+ Continuous Days)
+  // -------------------------------------------------------------
+  const [notFilledRows, setNotFilledRows] = useState<NotFilledDevoteeRow[]>([]);
+
+  // -------------------------------------------------------------
   // DOWNLOAD PROGRESS TAB STATE (Item 6)
   // -------------------------------------------------------------
   const [downloadSelectedDevotee, setDownloadSelectedDevotee] = useState<UserProfile | null>(null);
@@ -147,6 +166,8 @@ export const AdminReportsScreen = ({ navigation }: any) => {
       loadWeeklyData();
     } else if (activeTab === 'monthly') {
       loadMonthlyData();
+    } else if (activeTab === 'notFilled') {
+      loadNotFilledData();
     } else if (activeTab === 'download') {
       loadDownloadData();
     }
@@ -277,16 +298,109 @@ export const AdminReportsScreen = ({ navigation }: any) => {
     }
   };
 
+  const loadNotFilledData = async (forceRefresh = false) => {
+    setIsLoading(true);
+    try {
+      const lookbackStart = getDateStringOffsetIST(-120);
+      const [devotees, recentEntries] = await Promise.all([
+        authService.getAllCounselees(forceRefresh),
+        sadhanaService.getAllEntriesForDateRange(lookbackStart, todayStr, forceRefresh),
+      ]);
+      const approved = devotees.filter((u) => u.status === 'approved' && u.role !== 'counsellor');
+      setAllCounselees(approved);
+
+      const entriesByUser = new Map<string, SadhanaEntry[]>();
+      (recentEntries || []).forEach((entry) => {
+        if (!entry?.userId || !isGenuineDevoteeSubmission(entry)) return;
+        const list = entriesByUser.get(entry.userId) || [];
+        list.push(entry);
+        entriesByUser.set(entry.userId, list);
+      });
+
+      // Fallback check for devotees with no genuine submission in the past 120 days
+      const usersNeedingLatest = approved.filter((u) => !entriesByUser.has(u.uid));
+      if (usersNeedingLatest.length > 0) {
+        await Promise.all(
+          usersNeedingLatest.map(async (u) => {
+            try {
+              const latest = await sadhanaService.getLatestEntryForUser(u.uid);
+              if (latest && isGenuineDevoteeSubmission(latest)) {
+                entriesByUser.set(u.uid, [latest]);
+              }
+            } catch {}
+          })
+        );
+      }
+
+      const rows: NotFilledDevoteeRow[] = [];
+      approved.forEach((u) => {
+        const res = calculateContinuousNotFilledDays({
+          entries: entriesByUser.get(u.uid) || [],
+          createdAt: u.createdAt,
+          todayStr,
+          yesterdayStr,
+        });
+        if (res.continuousMissedDays >= 3) {
+          rows.push({
+            user: u,
+            continuousMissedDays: res.continuousMissedDays,
+            lastFilledDate: res.lastFilledDate,
+            hasNeverFilled: res.hasNeverFilled,
+          });
+        }
+      });
+
+      rows.sort((a, b) => {
+        if (b.continuousMissedDays !== a.continuousMissedDays) {
+          return b.continuousMissedDays - a.continuousMissedDays;
+        }
+        return (a.user.displayName || '').localeCompare(b.user.displayName || '');
+      });
+      setNotFilledRows(rows);
+    } catch (e) {
+      console.warn('Error loading not filled reports:', e);
+    } finally {
+      setIsLoading(false);
+      setIsRefreshing(false);
+    }
+  };
+
   const onRefresh = () => {
     setIsRefreshing(true);
     if (activeTab === 'daily') loadDailyData(true);
     else if (activeTab === 'weekly') loadWeeklyData();
     else if (activeTab === 'monthly') loadMonthlyData();
+    else if (activeTab === 'notFilled') loadNotFilledData(true);
     else if (activeTab === 'download') {
       loadDownloadData(true);
       if (downloadSelectedDevotee) {
         loadDownloadDevoteeEntries(downloadSelectedDevotee.uid, true);
       }
+    }
+  };
+
+  const filteredNotFilledRows = useMemo(() => {
+    if (!searchQuery.trim()) return notFilledRows;
+    const q = searchQuery.toLowerCase();
+    return notFilledRows.filter(
+      (row) =>
+        (row.user.displayName || '').toLowerCase().includes(q) ||
+        (row.user.phoneNumber || '').toLowerCase().includes(q) ||
+        String(row.user.declaredRounds || 16).includes(q)
+    );
+  }, [notFilledRows, searchQuery]);
+
+  const handleCopyNotFilledSummary = async () => {
+    if (filteredNotFilledRows.length === 0) return;
+    const lines = filteredNotFilledRows.map(
+      (row) => `${row.user.displayName || 'Devotee'} = ${row.continuousMissedDays} Days`
+    );
+    const text = `Sadhana Not Filled (3+ Continuous Days as of ${formatDateToDevoteeFormat(yesterdayStr)}):\n\n${lines.join('\n')}`;
+    try {
+      await Clipboard.setStringAsync(text);
+      Alert.alert('Copied!', 'Not Filled list copied to clipboard.');
+    } catch {
+      Share.share({ message: text }).catch(() => {});
     }
   };
 
@@ -755,9 +869,9 @@ export const AdminReportsScreen = ({ navigation }: any) => {
         onBackPress={() => navigation.goBack()}
       />
 
-      {/* 4 Main Tabs: Daily, Weekly, Monthly, Download */}
+      {/* 5 Main Tabs: Daily, Weekly, Monthly, Not Filled, Download */}
       <View style={[styles.tabContainer, { backgroundColor: theme.colors.surface, borderColor: theme.colors.border }]}>
-        {(['daily', 'weekly', 'monthly', 'download'] as const).map((tab) => {
+        {(['daily', 'weekly', 'monthly', 'notFilled', 'download'] as const).map((tab) => {
           const isActive = activeTab === tab;
           const label =
             tab === 'daily'
@@ -766,6 +880,8 @@ export const AdminReportsScreen = ({ navigation }: any) => {
               ? 'Weekly'
               : tab === 'monthly'
               ? 'Monthly'
+              : tab === 'notFilled'
+              ? 'Not Filled'
               : 'Download';
           return (
             <TouchableOpacity
@@ -778,6 +894,7 @@ export const AdminReportsScreen = ({ navigation }: any) => {
               activeOpacity={0.8}
             >
               <Text
+                numberOfLines={1}
                 style={[
                   styles.tabText,
                   { color: isActive ? '#FFFFFF' : theme.colors.textMuted },
@@ -1808,7 +1925,102 @@ export const AdminReportsScreen = ({ navigation }: any) => {
           )}
 
           {/* ========================================================= */}
-          {/* TAB 4: DOWNLOAD PROGRESS (EXCEL / SPREADSHEET)             */}
+          {/* TAB 4: NOT FILLED (3+ CONTINUOUS DAYS)                    */}
+          {/* ========================================================= */}
+          {activeTab === 'notFilled' && (
+            <View style={{ marginTop: 4 }}>
+              <View style={[styles.notFilledSummaryCard, { backgroundColor: '#FEF2F2', borderColor: '#FECACA' }]}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.notFilledSummaryTitle}>
+                    {filteredNotFilledRows.length} {filteredNotFilledRows.length === 1 ? 'Devotee' : 'Devotees'} Not Filled (3+ Continuous Days)
+                  </Text>
+                  <Text style={styles.notFilledSummarySub}>
+                    Counted continuously up to {formatDateToDevoteeFormat(yesterdayStr)}. Filling even 1 day resets the streak.
+                  </Text>
+                </View>
+                {filteredNotFilledRows.length > 0 && (
+                  <TouchableOpacity
+                    style={styles.notFilledCopyBtn}
+                    onPress={handleCopyNotFilledSummary}
+                    activeOpacity={0.8}
+                  >
+                    <Ionicons name="copy-outline" size={14} color="#DC2626" />
+                    <Text style={styles.notFilledCopyBtnText}>Copy</Text>
+                  </TouchableOpacity>
+                )}
+              </View>
+
+              {filteredNotFilledRows.length === 0 ? (
+                <View style={[styles.emptyCard, { backgroundColor: theme.colors.card, borderRadius: 12, borderWidth: 1, borderColor: theme.colors.border }]}>
+                  <Ionicons name="checkmark-circle-outline" size={40} color="#16A34A" />
+                  <Text style={[styles.emptyText, { color: theme.colors.text, fontWeight: '700' }]}>
+                    All devotees are up to date!
+                  </Text>
+                  <Text style={[styles.emptyText, { color: theme.colors.textMuted, marginTop: 4 }]}>
+                    No approved devotee has missed 3 or more continuous days.
+                  </Text>
+                </View>
+              ) : (
+                filteredNotFilledRows.map((row) => {
+                  const isSevere = row.continuousMissedDays >= 7;
+                  return (
+                    <View
+                      key={row.user.uid}
+                      style={[
+                        styles.notFilledRowCard,
+                        { backgroundColor: theme.colors.card, borderColor: theme.colors.border },
+                      ]}
+                    >
+                      <View style={{ flex: 1, paddingRight: 10 }}>
+                        <Text style={[styles.devoteeName, { color: theme.colors.text }]}>
+                          {row.user.displayName || 'Devotee'}
+                        </Text>
+                        <Text style={[styles.notFilledMetaText, { color: theme.colors.textMuted }]}>
+                          {row.lastFilledDate
+                            ? `Last filled: ${formatDateToDevoteeFormat(row.lastFilledDate)}`
+                            : `Never filled yet${row.user.createdAt ? ` • Joined ${formatDateToDevoteeFormat(row.user.createdAt.split('T')[0])}` : ''}`}
+                        </Text>
+                        {row.user.phoneNumber ? (
+                          <Text style={[styles.devoteePhone, { color: theme.colors.textMuted }]}>
+                            {row.user.phoneNumber} • {row.user.declaredRounds || 16} rounds
+                          </Text>
+                        ) : null}
+                      </View>
+                      <View
+                        style={[
+                          styles.notFilledDaysBadge,
+                          {
+                            backgroundColor: isSevere ? '#FEE2E2' : '#FEF3C7',
+                            borderColor: isSevere ? '#FCA5A5' : '#FDE68A',
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.notFilledDaysValue,
+                            { color: isSevere ? '#DC2626' : '#B45309' },
+                          ]}
+                        >
+                          {row.continuousMissedDays} {row.continuousMissedDays === 1 ? 'Day' : 'Days'}
+                        </Text>
+                        <Text
+                          style={[
+                            styles.notFilledDaysSub,
+                            { color: isSevere ? '#991B1B' : '#92400E' },
+                          ]}
+                        >
+                          Not Filled
+                        </Text>
+                      </View>
+                    </View>
+                  );
+                })
+              )}
+            </View>
+          )}
+
+          {/* ========================================================= */}
+          {/* TAB 5: DOWNLOAD PROGRESS (EXCEL / SPREADSHEET)             */}
           {/* ========================================================= */}
           {activeTab === 'download' && (
             <View style={{ marginTop: 8 }}>
@@ -2136,6 +2348,7 @@ const styles = StyleSheet.create({
   tabButton: {
     flex: 1,
     paddingVertical: 9,
+    paddingHorizontal: 2,
     alignItems: 'center',
     justifyContent: 'center',
     borderRadius: 8,
@@ -2144,7 +2357,7 @@ const styles = StyleSheet.create({
     ...THEME.shadows.soft,
   },
   tabText: {
-    fontSize: 12,
+    fontSize: 11,
     fontWeight: '600',
   },
   searchBoxCard: {
@@ -2703,5 +2916,70 @@ const styles = StyleSheet.create({
     marginTop: 8,
     fontSize: 12,
     textAlign: 'center',
+  },
+  notFilledSummaryCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    padding: 12,
+    borderRadius: 12,
+    borderWidth: 1,
+    marginBottom: 10,
+    gap: 10,
+  },
+  notFilledSummaryTitle: {
+    fontSize: 13.5,
+    fontWeight: 'bold',
+    color: '#991B1B',
+  },
+  notFilledSummarySub: {
+    fontSize: 11,
+    color: '#B91C1C',
+    marginTop: 2,
+  },
+  notFilledCopyBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: '#FFFFFF',
+    borderColor: '#FCA5A5',
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+  },
+  notFilledCopyBtnText: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    color: '#DC2626',
+  },
+  notFilledRowCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    padding: 12,
+    borderRadius: 12,
+    borderWidth: 1,
+    marginBottom: 8,
+    ...THEME.shadows.soft,
+  },
+  notFilledMetaText: {
+    fontSize: 11.5,
+    marginTop: 3,
+  },
+  notFilledDaysBadge: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 10,
+    borderWidth: 1,
+    alignItems: 'center',
+    minWidth: 74,
+  },
+  notFilledDaysValue: {
+    fontSize: 14,
+    fontWeight: '800',
+  },
+  notFilledDaysSub: {
+    fontSize: 10,
+    fontWeight: '600',
   },
 });

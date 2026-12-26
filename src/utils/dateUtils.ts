@@ -21,6 +21,15 @@ export function getTodayDateStringIST(): string {
   return formatDateToString(istDate);
 }
 
+/**
+ * Returns 'YYYY-MM-DD' in IST shifted by daysDelta (e.g. -1 for yesterday)
+ */
+export function getDateStringOffsetIST(daysDelta: number): string {
+  const istDate = getNowInIST();
+  const shifted = new Date(istDate.getTime() + daysDelta * 24 * 60 * 60 * 1000);
+  return formatDateToString(shifted);
+}
+
 export function formatDateToString(d: Date): string {
   const year = d.getFullYear();
   const month = String(d.getMonth() + 1).padStart(2, '0');
